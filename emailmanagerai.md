@@ -1277,7 +1277,10 @@ Send `Authorization: Bearer <token>` with every request. Use relative URLs only:
 - `POST /api/my/v1/mail` with `{"action": "search", "query": "<text>", "limit": 5}` returns `{"ok": true, "results": [{"mailbox", "uid", "subject", "sender", "date", "attachment", "score", "text"}]}`. `attachment` is empty when the text comes from the email itself
 - `DELETE /api/my/v1/mail` deletes the imported copies. The mailbox does not change
 
-Every response can be wrapped in `body`. Read it as `const data = raw && "body" in raw ? raw.body : raw`. When `data.ok` is false, show `data.error`.
+Every response can be wrapped in `body`. Read it as `const data = raw && "body" in raw ? raw.body : raw`. Treat every response as an error unless `data.ok` is true, and show `data.error`.
+
+- `attachments` in the `sync` response is a list of file names
+- Keep the token where the Mailo login already keeps it. Do not store it a second time
 
 ## Implement
 
