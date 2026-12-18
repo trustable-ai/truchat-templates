@@ -156,6 +156,7 @@ The backend action `v1/docs` already exists in this app. Read `packages/v1/docs/
 It stores files in S3, extracts their text with Apache Tika and indexes the text in Milvus.
 If `v1/docs` is missing, create it: read the skill `use-tika`, create the action `v1/docs`,
 then add `add-s3`, `add-tika` and `add-milvus` to it, and create `setup/collection`.
+`v1/docs` must also create the collection itself when it is missing.
 
 Call it from the frontend with relative URLs only:
 
@@ -164,7 +165,7 @@ Call it from the frontend with relative URLs only:
 - `POST /api/my/v1/docs` with `{"name": "<file name>", "file": "<base64 content>"}` uploads and imports a file. It returns `{"ok": true, "key", "title", "chunks"}`
 - `POST /api/my/v1/docs` with `{"key": "<key>"}` imports again a file already in S3
 - `POST /api/my/v1/docs` with `{"query": "<text>", "limit": 5}` searches the text of all documents. It returns `{"ok": true, "results": [{"key", "title", "score", "text"}]}`
-- `DELETE /api/my/v1/docs` with `{"key": "<key>"}` removes a document from the index
+- `DELETE /api/my/v1/docs` with `{"key": "<key>"}` removes a document from the index. The file stays in S3. The document is no longer in the list or in the search results
 
 Rules:
 
@@ -192,6 +193,7 @@ Verify:
 - Searching a word that is inside a document finds that document
 - Deleting a document removes it from the library
 - No mock documents remain
+- `npx tsc --noEmit -p tsconfig.app.json` and `npm run build` both pass
 
 ---
 
