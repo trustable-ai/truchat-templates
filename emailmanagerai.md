@@ -1245,7 +1245,74 @@ Chat loading must not wait for IMAP unless the user explicitly requests email co
 
 ---
 
-# 6. Test Performance, IMAP, Redis, Email Context and Chat Non-Regression
+# 6. Import Emails and Attachments, and Ask the Chat About All of Them
+
+Step 5 gives the chat the emails the user selects. This step lets the user import the mailbox, so the chat can find the right emails by itself.
+
+The backend already exists in this app: the action `v1/mail` and the retrieval in `v1/chat`. Read `packages/v1/mail/mail.py` first and do not rewrite it.
+If `v1/mail` is missing, read the skills `use-imap` and `use-tika`, create the action `v1/mail` with `add-redis`, `add-tika` and `add-milvus`, and create `setup/mail-collection`.
+
+## Use the Existing Mailo Session
+
+`v1/mail` accepts the token returned by `imap-login`. For this, the Redis record must be stored at:
+
+```text
+{ctx.REDIS_PREFIX}session:{token}
+```
+
+and must be a JSON object with exactly these names:
+
+```json
+{"host": "imap.gmail.com", "username": "...", "password": "..."}
+```
+
+Do not ask the user to sign in twice.
+
+## API
+
+Send `Authorization: Bearer <token>` with every request. Use relative URLs only:
+
+- `POST /api/my/v1/mail` with `{"action": "sync", "mailbox": "INBOX", "limit": 10, "days": 30}` imports the next batch of new emails. It returns `{"ok": true, "imported": [{"uid", "subject", "attachments"}], "remaining": 12, "problems": [{"uid", "error"}]}`
+- `GET /api/my/v1/mail` returns the imported emails: `{"ok": true, "emails": [{"mailbox", "uid", "subject", "sender", "date"}]}`
+- `POST /api/my/v1/mail` with `{"action": "search", "query": "<text>", "limit": 5}` returns `{"ok": true, "results": [{"mailbox", "uid", "subject", "sender", "date", "attachment", "score", "text"}]}`. `attachment` is empty when the text comes from the email itself
+- `DELETE /api/my/v1/mail` deletes the imported copies. The mailbox does not change
+
+Every response can be wrapped in `body`. Read it as `const data = raw && "body" in raw ? raw.body : raw`. When `data.ok` is false, show `data.error`.
+
+## Implement
+
+- An "Import emails" button. Call `sync`, then call it again while `remaining` is greater than 0. Show the progress and a Stop button. Stop at the first error
+- Import only when the user clicks. `days` is used only the first time; later imports read only the new emails
+- Show `problems` as a small list: one unreadable attachment does not stop the import
+- A search of the imported emails and attachments. Opening a result opens that email in the reader
+- A "Delete imported emails" action with a confirmation
+- A chat switch "Search my imported emails", off by default
+
+## Chat
+
+When the switch is on, add one field to the existing chat request:
+
+```json
+{"mail_token": "<token>"}
+```
+
+When the switch is off, do not send the field. The request must be exactly the same as before.
+The chat finds the emails itself and cites them as [number].
+
+### Test checklist
+
+Verify:
+
+- Importing twice does not create duplicates
+- Emails stay unread in the real mailbox
+- Searching a word inside a PDF attachment finds its email
+- With the switch on, the chat answers from an imported email and cites it
+- With the switch off, the chat knows nothing about the emails
+- After logout, the import and the search are refused
+
+---
+
+# 7. Test Performance, IMAP, Redis, Email Context and Chat Non-Regression
 
 Add deterministic tests and validate actual runtime behavior.
 
