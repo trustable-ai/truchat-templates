@@ -173,6 +173,8 @@ Rules:
 - When `data.ok` is false, show `data.error` to the user.
 - Read the uploaded file with `FileReader.readAsDataURL` and send only the part after the comma as `file`.
 - The document `key` is the document id everywhere in the UI.
+- `title` is the document's own title, or the file name if it has none. It is the same in every response.
+- The S3 key is `docs/<file name>`. Uploading the same file name again replaces the document.
 
 Implement:
 
