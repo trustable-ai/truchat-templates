@@ -171,7 +171,8 @@ Rules:
 
 - Every response can be wrapped in `body`. Read it as `const data = raw && "body" in raw ? raw.body : raw`.
 - When `data.ok` is false, show `data.error` to the user.
-- Read the uploaded file with `FileReader.readAsDataURL` and send only the part after the comma as `file`.
+- The platform refuses requests over 1 MB. Send every file in parts of 700000 bytes, one after the other: cut it with `file.slice(start, start + 700000)`, read each part with `FileReader.readAsDataURL` and send only what is after the comma.
+- For each part send `{"name", "upload", "part", "parts", "file"}`: `upload` is one `crypto.randomUUID()` for the whole file, `part` starts from 0, `parts` is the number of parts. Replies before the last are `{"ok": true, "received": <n>}`; the last reply is the result of the import. Use `received` for the progress bar.
 - The document `key` is the document id everywhere in the UI.
 - `title` is the document's own title, or the file name if it has none. It is the same in every response.
 - The S3 key is `docs/<file name>`. Uploading the same file name again replaces the document.
