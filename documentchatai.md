@@ -148,7 +148,59 @@ Verify:
 
 ---
 
-# 3 - Document Viewer and AI Notebook Workspace
+# 3 - Real Documents: S3, Tika and Milvus
+
+Replace the mock documents with real documents stored by the backend.
+
+The backend action `v1/docs` already exists in this app. Read `packages/v1/docs/docs.py` first.
+It stores files in S3, extracts their text with Apache Tika and indexes the text in Milvus.
+If `v1/docs` is missing, create it: read the skill `use-tika`, create the action `v1/docs`,
+then add `add-s3`, `add-tika` and `add-milvus` to it, and create `setup/collection`.
+`v1/docs` must also create the collection itself when it is missing.
+
+Call it from the frontend with relative URLs only:
+
+- `GET /api/my/v1/docs` returns `{"ok": true, "documents": [{"key", "title", "chunks"}]}`
+- `GET /api/my/v1/docs?key=<key>` returns one document: `{"ok": true, "key", "title", "type", "size", "author", "pages", "modified", "chars", "text"}`
+- `POST /api/my/v1/docs` with `{"name": "<file name>", "file": "<base64 content>"}` uploads and imports a file. It returns `{"ok": true, "key", "title", "chunks"}`
+- `POST /api/my/v1/docs` with `{"key": "<key>"}` imports again a file already in S3
+- `POST /api/my/v1/docs` with `{"query": "<text>", "limit": 5}` searches the text of all documents. It returns `{"ok": true, "results": [{"key", "title", "score", "text"}]}`
+- `DELETE /api/my/v1/docs` with `{"key": "<key>"}` removes a document from the index. The file stays in S3. The document is no longer in the list or in the search results
+
+Rules:
+
+- Every response can be wrapped in `body`. Read it as `const data = raw && "body" in raw ? raw.body : raw`.
+- When `data.ok` is false, show `data.error` to the user.
+- The platform refuses requests over 1 MB. Send every file in parts of 700000 bytes, one after the other: cut it with `file.slice(start, start + 700000)`, read each part with `FileReader.readAsDataURL` and send only what is after the comma.
+- For each part send `{"name", "upload", "part", "parts", "file"}`: `upload` is one random hexadecimal id of 32 characters, made with `crypto.getRandomValues` (`crypto.randomUUID` does not exist on http pages), the same for the whole file, `part` starts from 0, `parts` is the number of parts. Replies before the last are `{"ok": true, "received": <n>}`; the last reply is the result of the import. Use `received` for the progress bar.
+- The document `key` is the document id everywhere in the UI.
+- `title` is the document's own title, or the file name if it has none. It is the same in every response.
+- The S3 key is `docs/<file name>`. Uploading the same file name again replaces the document.
+
+Implement:
+
+- Upload button and drag and drop: upload the file, show progress, then reload the library
+- Library: load the list from `GET /api/my/v1/docs` instead of the mock documents
+- Opening a document: load `GET /api/my/v1/docs?key=<key>` and show its text and metadata
+- Delete action: call `DELETE` and remove the card
+- Library search bar: call the search and show the matching documents with the matching text
+
+Supported files: PDF, DOCX, XLSX, PPTX, TXT, Markdown, HTML and EML. Tika reads all of them.
+
+### Test checklist
+
+Verify:
+
+- Uploading a PDF and a DOCX adds both to the library
+- Opening a document shows its real text and title
+- Searching a word that is inside a document finds that document
+- Deleting a document removes it from the library
+- No mock documents remain
+- `npx tsc --noEmit -p tsconfig.app.json` and `npm run build` both pass
+
+---
+
+# 4 - Document Viewer and AI Notebook Workspace
 
 Create the document workspace.
 
@@ -201,11 +253,17 @@ Verify:
 
 ---
 
-# 4 - AI Document Analysis Engine Interface
+# 5 - AI Document Analysis Engine Interface
 
 Transform the AI assistant into a contextual document analysis tool.
 
 The AI panel must work only with the currently opened document.
+
+Use the real text of the document: load it with `GET /api/my/v1/docs?key=<key>`.
+Send each action to the model with `POST /api/my/v1/chat` and `{"input": "<instruction>\n\n<document text>"}`.
+The answer is in the `output` field.
+The model does not support a JSON mode: write in the instruction "Reply with only a JSON object, no prose, no code fences" and the exact JSON shape,
+then parse `output` with `JSON.parse`. If parsing fails, retry once, then show the error.
 
 Add quick actions:
 
@@ -266,7 +324,7 @@ Verify:
 
 ---
 
-# 5 - Document Intelligence and Workflow System
+# 6 - Document Intelligence and Workflow System
 
 Add advanced document lifecycle features.
 
@@ -309,6 +367,9 @@ Create workflow timeline:
 
 Create intelligent search interface.
 
+Use `POST /api/my/v1/docs` with `{"query": "<text>"}`. Show `score` as the relevance score
+and the returned `text` as the matching passage.
+
 Search documents by:
 
 - keywords
@@ -342,7 +403,7 @@ Verify:
 
 ---
 
-# 6 - Final Document Management SaaS Interface
+# 7 - Final Document Management SaaS Interface
 
 Create the final professional SaaS experience.
 
