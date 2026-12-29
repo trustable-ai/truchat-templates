@@ -75,6 +75,8 @@ The only permitted functional extension is:
 ```text
 existing chat
 +
+truchat user token (step 2)
++
 explicit email context
 +
 email-related commands
@@ -174,9 +176,10 @@ Mailo flow:
 
 ```text
 Application
-→ Login
+→ truchat sign-in (user token)
+→ Connect mailbox
 → Nuvolaris IMAP action
-→ Redis opaque session
+→ Redis mailbox session of the signed-in user
 → Mailbox
 → first 20 messages
 → search / filters / pagination
@@ -197,10 +200,11 @@ Existing chat
 
 Implement:
 
-* Gmail IMAP login
-* Redis-backed opaque sessions
+* truchat sign-in with user accounts (step 2)
+* Gmail IMAP connection
+* Redis-backed mailbox sessions, one per signed-in user
 * Session validation on refresh
-* Logout/session revocation
+* Mailbox disconnect
 * Mailbox discovery
 * Maximum 20 messages per page
 * Server-side IMAP search
@@ -301,7 +305,52 @@ Then implement them.
 
 ---
 
-# 2. Implement Fast Nuvolaris/OpenServerless IMAP Actions and Redis Sessions
+# 2. Sign In to truchat Before Mailo
+
+Every user of the app has a truchat account. The mailbox is connected per user, so nothing of Mailo may render before the user is signed in.
+
+If the app already has this sign-in (a sign-in screen, `truchat_token` in `localStorage` and a helper that sends `Authorization: Bearer <token>`), for example because the AI Document Manager template was run first, reuse it, check it against the rules below, and do not build a second one.
+
+The backend action `v1/user` already exists in this app. Read the description at the top of `packages/v1/user/user.py` first and do not rewrite it.
+
+## API
+
+Use relative URLs only:
+
+- `POST /api/my/v1/user` with `{"action": "register", "username", "password"}` creates the account and signs in. It returns `{"ok": true, "token": "<token>", "user": {"id": <number>, "username": "<name>"}, "expires_in": 28800}`. A name already taken returns HTTP 409
+- `POST /api/my/v1/user` with `{"action": "login", "username", "password"}` returns the same. A wrong name or password returns HTTP 401 with `{"ok": false, "error": "Wrong username or password"}`; too many failed attempts return HTTP 429
+- `GET /api/my/v1/user` with the token returns `{"ok": true, "user": {"id", "username"}}`, or HTTP 401 when the session expired
+- `POST /api/my/v1/user` with `{"action": "logout"}` and the token signs out. It also disconnects the user's mailbox on the server
+
+Rules:
+
+- Every response can be wrapped in `body`. Read it as `const data = raw && "body" in raw ? raw.body : raw`. When `data.ok` is false, show `data.error`.
+- Username: 3 to 64 characters, lowercase letters, digits and `.` `_` `@` `-`. Password: at least 8 characters.
+- Keep `{"token", "user"}` in `localStorage` under the key `truchat_token`. This truchat token is the only token in the browser. Never store a password.
+- Create `src/lib/http.ts` with `apiFetch(path, { method, body, signal })`: it sends JSON, adds `Authorization: Bearer <token>` when there is a token, unwraps `body`, and on HTTP 401 from any call except `login` and `register` removes `truchat_token`, dispatches `window.dispatchEvent(new Event("truchat:expired"))` and throws. Every Mailo call and every call to `v1/user` and `v1/mail` goes through `apiFetch`.
+- Every request of the existing chat (`/stream/web/v1/chat` or `POST /api/my/v1/chat`) gets one more field in its JSON body: `"token": "<token>"`. This is the only change to the existing chat in this step. Do not change anything else in the chat request.
+
+## Implement
+
+- `src/lib/auth.tsx`: `AuthProvider` and `useAuth()` with `user`, `token`, `loading`, `signIn(username, password)`, `register(username, password)`, `signOut()` and `notice`. On load, when `truchat_token` exists, check it with `GET /api/my/v1/user` and show a full-screen spinner meanwhile. On HTTP 401, or on the `truchat:expired` event, clear the user and the token and show the sign-in screen with `notice` = "Your session expired, sign in again". `signOut()` calls `logout`, then always clears `truchat_token`, `truchat_mail` (step 7), the user, the token and all Mailo state
+- A sign-in screen: one centred card with a "Sign in" / "Create account" toggle, username and password fields with visible labels and `autoComplete`, a show/hide password button with an `aria-label`, a submit button that shows a spinner and disables the form while it runs, `notice` above the form and `data.error` under it with `role="alert"`. Enter submits
+- Wrap the app in `AuthProvider`. Without a user show only the sign-in screen: Mailo, the chat and every API call wait until the user is signed in
+- A user menu in the top bar with the username and "Sign out"
+
+### Test checklist
+
+Verify:
+
+- Creating an account and signing in both open Mailo
+- A wrong password shows "Wrong username or password"
+- Reloading the page keeps you signed in
+- "Sign out" returns to the sign-in screen
+- A wrong or expired token shows the sign-in screen with "Your session expired, sign in again"
+- The chat request has `"token"` and nothing else new
+
+---
+
+# 3. Implement Fast Nuvolaris/OpenServerless IMAP Actions and Redis Sessions
 
 Implement Mailo backend functionality exclusively using **Nuvolaris/OpenServerless actions**.
 
@@ -318,6 +367,26 @@ Create or complete:
 ```
 
 Do not modify unrelated OpenServerless actions.
+
+## truchat User Token
+
+Every Mailo action needs the truchat user token from step 2, sent as `Authorization: Bearer <token>`.
+
+Copy `packages/v1/user/session.py` into each Mailo action and read the user with:
+
+```python
+user = session.current_user(ctx, args)
+```
+
+When `user` is `None`, return HTTP 401 at once, before any IMAP work:
+
+```python
+return {"statusCode": 401, "body": {"ok": False, "error": "Not signed in or session expired"}}
+```
+
+The user id always comes from the token, never from the request body.
+
+There is no Mailo or mailbox token. The truchat user token is the only token.
 
 ## Hard Action Duration Requirement
 
@@ -355,30 +424,32 @@ ctx.REDIS_PREFIX
 
 Never hardcode Redis credentials.
 
-At login:
+At login (`imap-login`):
 
-1. Receive host, username, password.
-2. Validate required values immediately.
-3. Normalize Gmail IMAP host.
-4. Open one TLS connection with a finite timeout.
-5. Execute LOGIN immediately.
-6. Confirm AUTH state.
-7. Retrieve only minimal mailbox information necessary for login.
-8. Generate a cryptographically secure opaque token.
-9. Store credentials server-side in Redis.
+1. Read the signed-in user from the truchat token. No user: HTTP 401.
+2. Receive host, username, password.
+3. Validate required values immediately.
+4. Normalize Gmail IMAP host.
+5. Open one TLS connection with a finite timeout.
+6. Execute LOGIN immediately.
+7. Confirm AUTH state.
+8. Retrieve only minimal mailbox information necessary for login.
+9. Store credentials server-side in Redis under the signed-in user's id.
 10. Apply a limited TTL, such as 8 hours.
-11. Return the token and safe metadata.
+11. Return safe metadata only. Do not return any token.
 
-Logical Redis key:
+Logical Redis key, one per truchat user:
 
 ```text
-{ctx.REDIS_PREFIX}session:{opaque-token}
+{ctx.REDIS_PREFIX}mailo-session:u{user id}
 ```
+
+Connecting again replaces the user's previous mailbox record.
 
 The browser stores only:
 
 ```text
-opaque token
+the truchat user token (step 2)
 ```
 
 Never return or persist client-side:
@@ -397,10 +468,14 @@ server secrets
 It should primarily perform:
 
 ```text
-Bearer token
-→ Redis lookup
-→ valid / invalid
+Bearer truchat user token
+→ Redis lookup of the user
+→ Redis lookup of that user's mailbox record
+→ connected / not connected
 ```
+
+Reply HTTP 401 only when the truchat token is missing or expired.
+When the user is signed in but has no mailbox record, reply `{"ok": true, "connected": false}`.
 
 Do not contact IMAP unless absolutely necessary.
 
@@ -411,10 +486,12 @@ A page refresh should not trigger a slow IMAP login just to verify whether the R
 Logout must be fast:
 
 ```text
-token
-→ Redis DELETE
+user from the truchat token
+→ Redis DELETE of that user's mailbox record
 → response
 ```
+
+`imap-logout` only disconnects the mailbox. The user stays signed in to truchat.
 
 Do not contact IMAP simply to invalidate the Mailo session.
 
@@ -701,7 +778,7 @@ Cleanup must never itself block the action until the platform timeout.
 
 ---
 
-# 3. Build the Beautiful Responsive React + Tailwind Mailo Interface
+# 4. Build the Beautiful Responsive React + Tailwind Mailo Interface
 
 Build Mailo using:
 
@@ -774,6 +851,8 @@ apiSearchMails
 apiReadMail
 ```
 
+Every function calls `apiFetch` from step 2, so the truchat user token is always sent and HTTP 401 shows the sign-in screen.
+
 Do not move or rewrite the existing chat API implementation.
 
 Mailo API calls and chat API calls should remain separate.
@@ -796,9 +875,11 @@ Display useful Retry UI after timeout.
 
 Do not automatically retry repeatedly.
 
-## Authentication
+## Mailbox Connection
 
-Create Mailo authentication/session state handling:
+The user is already signed in to truchat (step 2).
+
+Create Mailo mailbox connection state handling:
 
 ```text
 loading
@@ -810,7 +891,9 @@ logout()
 refresh()
 ```
 
-Only store the opaque session token.
+Do not store any mailbox token: there is none. The truchat user token from step 2 is the only token.
+
+`logout()` here only disconnects the mailbox (`imap-logout`) and shows the Connect Mailbox screen. "Sign out" in the user menu (step 2) signs out of truchat.
 
 On page refresh:
 
@@ -822,9 +905,11 @@ React
 
 Do not automatically reconnect to IMAP simply to validate a session.
 
-## Login Screen
+## Connect Mailbox Screen
 
-Create a polished Mailo login view:
+Show it after the truchat sign-in, when `session-status` says the mailbox is not connected.
+
+Create a polished Mailo mailbox connection view:
 
 ```text
 Mailo
@@ -957,7 +1042,7 @@ Do not automatically download attachments.
 
 ---
 
-# 4. Restyle the Existing Chat Without Changing Its Functionality
+# 5. Restyle the Existing Chat Without Changing Its Functionality
 
 The existing chat must remain exactly the same in terms of functionality.
 
@@ -1027,6 +1112,8 @@ Do not replace the existing chat with a new chat implementation.
 
 Do not create a second chat.
 
+Keep the `token` field added to the chat request in step 2.
+
 The rule is:
 
 ```text
@@ -1060,7 +1147,7 @@ Preserve ongoing conversation state.
 
 ---
 
-# 5. Allow the Existing Chat to Interact with Emails
+# 6. Allow the Existing Chat to Interact with Emails
 
 This is the only permitted functional extension to the existing chat.
 
@@ -1131,6 +1218,8 @@ request before Mailo
 ==
 request after Mailo
 ```
+
+The `token` field from step 2 is part of the request in both cases.
 
 Do not even add an empty context object if doing so changes the existing payload.
 
@@ -1245,32 +1334,30 @@ Chat loading must not wait for IMAP unless the user explicitly requests email co
 
 ---
 
-# 6. Import Emails and Attachments, and Ask the Chat About All of Them
+# 7. Import Emails and Attachments, and Ask the Chat About All of Them
 
-Step 5 gives the chat the emails the user selects. This step lets the user import the mailbox, so the chat can find the right emails by itself.
+Step 6 gives the chat the emails the user selects. This step lets the user import the mailbox, so the chat can find the right emails by itself.
 
 The backend already exists in this app: the action `v1/mail` and the retrieval in `v1/chat`. Read `packages/v1/mail/mail.py` first and do not rewrite it.
 If `v1/mail` is missing, read the skills `use-imap` and `use-tika`, create the action `v1/mail` with `add-redis`, `add-tika` and `add-milvus`, and create `setup/mail-collection`.
 
-## Use the Existing Mailo Session
+## Use the truchat User Token
 
-`v1/mail` accepts the token returned by `imap-login`. For this, the Redis record must be stored at:
+`v1/mail` uses the truchat user token from step 2, like every Mailo action. There is no separate mail token.
+`v1/mail` has its own mailbox connection, kept on the server for the signed-in user:
 
-```text
-{ctx.REDIS_PREFIX}session:{token}
-```
+- `POST /api/my/v1/mail` with `{"action": "login", "host": "imap.gmail.com", "username", "password"}` connects the user's mailbox for the import. It does not return a token
+- `POST /api/my/v1/mail` with `{"action": "logout"}` disconnects the mailbox from `v1/mail`. The user stays signed in to truchat
 
-and must be a JSON object with exactly these names:
+Do not ask the user to sign in twice:
 
-```json
-{"host": "imap.gmail.com", "username": "...", "password": "..."}
-```
-
-Do not ask the user to sign in twice.
+- When the user submits the Connect Mailbox form, call `imap-login` and the `v1/mail` `login` at the same time, with the same host, username and password. Then clear the password from memory
+- When the user disconnects the mailbox, call `imap-logout` and the `v1/mail` `logout`
+- When the `v1/mail` `login` succeeds, set `truchat_mail` to `"1"` in `localStorage`. Remove it after disconnecting the mailbox, after signing out of truchat, and when a `v1/mail` call fails because no mailbox is connected; then show the Connect Mailbox screen
 
 ## API
 
-Send `Authorization: Bearer <token>` with every request. Use relative URLs only:
+Send the truchat user token as `Authorization: Bearer <token>` with every request: use `apiFetch` from step 2. Use relative URLs only:
 
 - `POST /api/my/v1/mail` with `{"action": "sync", "mailbox": "INBOX", "limit": 10, "days": 30}` imports the next batch of new emails. It returns `{"ok": true, "imported": [{"uid", "subject", "attachments"}], "remaining": 12, "problems": [{"uid", "error"}]}`
 - `GET /api/my/v1/mail` returns the imported emails: `{"ok": true, "emails": [{"mailbox", "uid", "subject", "sender", "date"}]}`
@@ -1280,7 +1367,9 @@ Send `Authorization: Bearer <token>` with every request. Use relative URLs only:
 Every response can be wrapped in `body`. Read it as `const data = raw && "body" in raw ? raw.body : raw`. Treat every response as an error unless `data.ok` is true, and show `data.error`.
 
 - `attachments` in the `sync` response is a list of file names
-- Keep the token where the Mailo login already keeps it. Do not store it a second time
+- HTTP 401 means the truchat session expired: `apiFetch` already shows the sign-in screen
+- There is no mail token. Do not store any token other than `truchat_token`
+- Every user sees only their own imported emails
 
 ## Implement
 
@@ -1289,17 +1378,18 @@ Every response can be wrapped in `body`. Read it as `const data = raw && "body" 
 - Show `problems` as a small list: one unreadable attachment does not stop the import
 - A search of the imported emails and attachments. Opening a result opens that email in the reader
 - A "Delete imported emails" action with a confirmation
-- A chat switch "Search my imported emails", off by default
+- A chat switch "Search my imported emails", off by default, visible only when `truchat_mail` is set
 
 ## Chat
 
-When the switch is on, add one field to the existing chat request:
+When the switch is on, add one field to the existing chat request, next to the `token` field from step 2:
 
 ```json
-{"mail_token": "<token>"}
+{"token": "<token>", "mail": true}
 ```
 
-When the switch is off, do not send the field. The request must be exactly the same as before.
+When the switch is off, do not send `mail`. The request must be exactly the same as before, with `token`.
+Never send `mail_token`: it no longer exists.
 The chat finds the emails itself and cites them as [number].
 
 ### Test checklist
@@ -1311,11 +1401,13 @@ Verify:
 - Searching a word inside a PDF attachment finds its email
 - With the switch on, the chat answers from an imported email and cites it
 - With the switch off, the chat knows nothing about the emails
-- After logout, the import and the search are refused
+- After disconnecting the mailbox, the import and the search are refused and the chat switch disappears
+- After signing out of truchat, the sign-in screen is shown and nothing of the mailbox is reachable
+- A second account does not see the first account's imported emails, and its chat does not find them
 
 ---
 
-# 7. Test Performance, IMAP, Redis, Email Context and Chat Non-Regression
+# 8. Test Performance, IMAP, Redis, Email Context and Chat Non-Regression
 
 Add deterministic tests and validate actual runtime behavior.
 
@@ -1381,7 +1473,7 @@ Verify before and after:
 * history semantics are unchanged
 * message lifecycle is unchanged
 * API contract is unchanged without email context
-* request payload is unchanged without email context
+* request payload is unchanged without email context, apart from the `token` field from step 2
 * error behavior is unchanged
 * chat state persists as before
 * existing chat actions work exactly as before
@@ -1444,15 +1536,18 @@ Verify:
 
 Verify:
 
-* login creates opaque session
+* login stores the mailbox record under the signed-in user's id
 * Redis key uses `ctx.REDIS_PREFIX`
 * session receives TTL
 * IMAP credentials remain server-side
-* `session-status` validates Redis token
-* expired tokens fail
-* invalid tokens fail
-* logout revokes session
+* `session-status` validates the truchat user token in Redis
+* a missing truchat token returns HTTP 401
+* an expired truchat token returns HTTP 401
+* an invalid truchat token returns HTTP 401
+* logout removes only the user's mailbox record
+* one user never reaches another user's mailbox
 * browser never receives password
+* browser never receives a mailbox token
 
 ## Login Acceptance Tests
 
@@ -1461,7 +1556,6 @@ Valid:
 ```json
 {
   "ok": true,
-  "token": "...",
   "user": {},
   "mailboxes": []
 }
@@ -1610,7 +1704,7 @@ Frontend:
 * [ ] Existing tools are unchanged
 * [ ] Existing normal prompts are unchanged
 * [ ] Existing chat action is unchanged unless minimal additive email context was unavoidable
-* [ ] Existing ordinary chat payload is unchanged
+* [ ] Existing ordinary chat payload is unchanged, apart from the `token` field
 * [ ] Existing chat can interact with explicitly selected emails
 * [ ] Opening an email does not automatically attach context
 * [ ] Backend uses Nuvolaris/OpenServerless actions
@@ -1618,8 +1712,9 @@ Frontend:
 * [ ] Redis uses `ctx.REDIS`
 * [ ] Redis keys use `ctx.REDIS_PREFIX`
 * [ ] Session validation uses Redis
-* [ ] Browser stores only opaque session token
-* [ ] Logout revokes Redis session
+* [ ] Browser stores only the truchat user token
+* [ ] Every Mailo action refuses requests without a valid truchat token
+* [ ] Mailbox disconnect removes the user's Redis mailbox record
 * [ ] Every IMAP helper executes LOGIN
 * [ ] LIST never runs in NONAUTH
 * [ ] EXAMINE never runs in NONAUTH
@@ -1673,6 +1768,7 @@ Do not claim completion if:
 * the chat was rewritten
 * the `NONAUTH/EXAMINE` bug remains reproducible
 * Redis sessions are missing
+* any action works without the truchat user token
 * IMAP credentials reach the browser
 * more than 20 messages are automatically loaded
 * IMAP actions scan the entire mailbox
